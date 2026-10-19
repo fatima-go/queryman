@@ -128,19 +128,24 @@ func NewQueryman(pref QuerymanPreference) (*QueryMan, error) {
 
 	if manager.preference.SlowQueryDuration > 0 && manager.preference.SlowQueryFunc != nil {
 		manager.execRecordChan = make(chan queryExecution, int(math.MaxUint16))
-		go func() {
-			r := <-manager.execRecordChan
-			if r.close {
-				return
-			}
-
-			if r.elased > manager.preference.SlowQueryDuration {
-				manager.preference.SlowQueryFunc(r.stmtId, r.start, r.elased)
-			}
-		}()
+		go manager.watchSlowQuery()
 	}
 
 	return manager, nil
+}
+
+// watchSlowQuery execRecordChan을 close 레코드 또는 채널 종료까지 소비하며
+// SlowQueryDuration을 넘는 실행을 SlowQueryFunc로 통보한다.
+func (man *QueryMan) watchSlowQuery() {
+	for r := range man.execRecordChan {
+		if r.close {
+			return
+		}
+
+		if r.elased > man.preference.SlowQueryDuration {
+			man.preference.SlowQueryFunc(r.stmtId, r.start, r.elased)
+		}
+	}
 }
 
 func newFieldNameConverter(fieldNameConvert fieldNameConvertMethod) FieldNameConvertStrategy {

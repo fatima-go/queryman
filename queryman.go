@@ -366,7 +366,6 @@ func (man *QueryMan) Begin() (*DBTransaction, error) {
 		return nil, err
 	}
 
-	runtime.SetFinalizer(tx, closeTransaction)
 	return newTransaction(man, tx, man, man.fieldNameConverter), nil
 }
 
@@ -378,13 +377,7 @@ func (man *QueryMan) BeginTx(ctx context.Context) (*DBTransaction, error) {
 		return nil, err
 	}
 
-	runtime.SetFinalizer(tx, closeTransaction)
 	return newTransaction(man, tx, man, man.fieldNameConverter), nil
-}
-
-// you have to commit before closing transaction
-func closeTransaction(tx *sql.Tx) {
-	tx.Rollback()
 }
 
 func findFunctionName(pc uintptr) string {

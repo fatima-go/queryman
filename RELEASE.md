@@ -14,6 +14,22 @@
 수정:
 - `QueryResult.Scan()`이 저장된 에러 대신 nil을 반환하던 버그 수정
 - 동작하지 않던 `driver.ErrBadConn` 수동 재시도 블록 제거(non-idempotent 위험 제거)
+- 다건 `Execute` 트랜잭션의 메모리 누수 수정: `Begin()`/`BeginTx()`가 `*sql.Tx`에 걸던
+  `runtime.SetFinalizer` 제거. 단건 `Execute`/`Query`/`QueryRow`만 쓰는 트랜잭션은
+  이 결함의 영향을 받지 않는다
+  - 원인: `Tx.Prepare`로 만든 `*sql.Stmt`는 `tx.stmts`에 남고 그 `Stmt.cg`가 다시 `tx`를
+    가리키는 참조 순환을 만든다. finalizer가 붙은 객체가 순환에 포함되면 Go GC는 그 순환을
+    수거하지 않으므로, 트랜잭션 안에서 prepare 경로(슬라이스/구조체/맵 리스트 다건
+    `Execute`)를 거친 Tx가 commit 후에도 건수에 비례해 영구 잔존했다
+  - 이 finalizer는 안전망 역할도 하지 못했다. commit/rollback이 누락된 Tx는
+    `database/sql` 내부 goroutine이 계속 참조하므로 finalizer가 실행될 수 없고, commit된
+    Tx에서는 `Rollback()`이 `ErrTxDone`만 반환한다
+  - 회귀 테스트 추가(`TestCommittedTxWithPreparePathIsCollected`, `weak.Pointer` 기반)
+  - 트랜잭션 종료(commit/rollback)는 지금처럼 호출자 책임이며 `Begin()` 직후
+    `defer tx.Rollback()` 패턴을 권장한다
+- slow query 감시 goroutine이 첫 레코드 하나만 처리하고 종료하던 버그 수정
+  (`SlowQueryDuration`/`SlowQueryFunc` 설정 시). 종료 후에는 기록 채널(용량 65535)이
+  차면 다음 쿼리 호출이 영구 블록될 수 있었다. 이제 close 레코드까지 계속 소비한다
 
 호환성 주의:
 - `GetError().Error()` **전체 문자열 `==` 비교**에 의존하던 코드는 메시지 형식 변경으로
