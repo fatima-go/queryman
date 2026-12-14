@@ -125,7 +125,10 @@ func (r *QueryResult) scanToStruct(val *reflect.Value) error {
 		return r.wrapRows(err)
 	}
 
-	ss := newStructureScanner(r.fieldNameConverter, columns, val)
+	ss, err := newStructureScanner(r.fieldNameConverter, columns, val)
+	if err != nil {
+		return r.wrapRows(err)
+	}
 
 	return r.wrapRows(r.rows.Scan(ss.cloneScannerList()...))
 }
@@ -247,7 +250,10 @@ func (r *QueryRowResult) scanToStruct(val *reflect.Value) error {
 		return r.wrapRows(err)
 	}
 
-	ss := newStructureScanner(r.fieldNameConverter, columns, val)
+	ss, err := newStructureScanner(r.fieldNameConverter, columns, val)
+	if err != nil {
+		return r.wrapRows(err)
+	}
 
 	return r.wrapRows(r.rows.Scan(ss.cloneScannerList()...))
 }

@@ -25,6 +25,7 @@ type stubState struct {
 	mu         sync.Mutex
 	execErr    error
 	queryErr   error
+	rows       driver.Rows
 	rowsErr    error // rows 반복(Next) 단계에서 반환할 에러 (스트리밍 중 timeout 재현)
 	execCalls  int
 	queryCalls int
@@ -35,6 +36,7 @@ func (s *stubState) reset() {
 	defer s.mu.Unlock()
 	s.execErr = nil
 	s.queryErr = nil
+	s.rows = nil
 	s.rowsErr = nil
 	s.execCalls = 0
 	s.queryCalls = 0
@@ -77,10 +79,13 @@ func (stubStmt) Exec(args []driver.Value) (driver.Result, error) {
 func (stubStmt) Query(args []driver.Value) (driver.Rows, error) {
 	stub.mu.Lock()
 	stub.queryCalls++
-	e := stub.queryErr
+	e, rows := stub.queryErr, stub.rows
 	stub.mu.Unlock()
 	if e != nil {
 		return nil, e
+	}
+	if rows != nil {
+		return rows, nil
 	}
 	return stubRows{}, nil
 }

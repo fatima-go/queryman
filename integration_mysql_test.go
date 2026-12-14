@@ -13,42 +13,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
 
-// 통합 테스트는 실 MySQL이 필요하다. 환경변수로 접속 정보를 받아 구성하며,
-// 미설정/미접속 시 t.Skip 한다. 단위 테스트(fake/stub)가 핵심 검증을 담당하고,
-// 이 테스트는 readTimeout/rows 스트리밍/context 시나리오의 실환경 재현 보조다.
-//
-// 실행 예:
-//
-//	QUERYMAN_TEST_HOST=127.0.0.1:3306 QUERYMAN_TEST_USER=u \
-//	QUERYMAN_TEST_PASSWORD=p QUERYMAN_TEST_DB=test go test -run TestIntegration -v
-func integrationDSN(t *testing.T, extraParams string) string {
-	t.Helper()
-	host := os.Getenv("QUERYMAN_TEST_HOST")
-	if host == "" {
-		t.Skip("integration test skipped: set QUERYMAN_TEST_HOST to run against a real MySQL")
-	}
-	user := os.Getenv("QUERYMAN_TEST_USER")
-	pass := os.Getenv("QUERYMAN_TEST_PASSWORD")
-	db := os.Getenv("QUERYMAN_TEST_DB")
-	return fmt.Sprintf("%s:%s@tcp(%s)/%s?%s", user, pass, host, db, extraParams)
-}
-
 func openIntegrationMan(t *testing.T, dsn string, stmts map[string]QueryStatement) *QueryMan {
 	t.Helper()
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
-		t.Skipf("integration test skipped: open failed: %v", err)
+		t.Fatal(err)
 	}
 	if err := db.Ping(); err != nil {
-		t.Skipf("integration test skipped: ping failed: %v", err)
+		db.Close()
+		t.Fatal(err)
 	}
 	return &QueryMan{db: db, statementMap: stmts}
 }
@@ -137,5 +116,30 @@ func TestIntegrationRowsStreamingTimeout(t *testing.T) {
 	}
 	if _, ok := AsQueryError(streamErr); !ok {
 		t.Errorf("rows-stage error must be wrapped as QueryError, got: %v", streamErr)
+	}
+}
+
+// TestIntegrationScanDBTags verifies driver-provided aliases inside a transaction.
+func TestIntegrationScanDBTags(t *testing.T) {
+	pref := NewQuerymanPreference(t.TempDir(), integrationDSN(t, "timeout=5s"))
+	pref.UseDBTags = true
+	man, err := NewQueryman(pref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer man.Close()
+	tx, err := man.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	var member struct {
+		ID   int64 `db:"member_no"`
+		Name string
+	}
+	err = tx.QueryRowWithStmtContext(t.Context(), "SELECT ? AS member_no, 'Kim' AS name", 7).Scan(&member)
+	if err != nil || member.ID != 7 || member.Name != "Kim" {
+		t.Fatalf("transaction scan: %+v, %v", member, err)
 	}
 }

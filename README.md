@@ -65,6 +65,47 @@ go get github.com/fatima-go/queryman
 ```
 
 
+## Running tests
+
+```sh
+go test -count=1 -v ./...                  # Run all tests and show skips
+go test -short ./...                       # Skip MySQL without probing container tools
+go test -count=1 -run '^TestInsertBareParams$' ./...
+QUERYMAN_REQUIRE_MYSQL=true go test -count=1 ./...  # Require MySQL in CI
+```
+
+The first MySQL test starts one disposable MySQL 8.4 container for the test
+process. Each CRUD test recreates its tables, so it can run on its own.
+Use `-count=1` to bypass Go's test cache after changing your local environment.
+
+The suite tries these runtimes in order, moving on if startup or the MySQL
+readiness check fails.
+
+1. Lima with `nerdctl` in the existing `LIMA_INSTANCE` (default `default`),
+   then the existing default Colima profile with Docker or containerd.
+2. Podman with a reachable engine.
+3. Docker with a reachable engine.
+
+The first run may pull `docker.io/library/mysql:8.4`. The database uses a
+random password and a temporary loopback port. A separate helper owns the
+container and removes it and its anonymous volumes when the test process exits,
+including on a timeout, panic, SIGINT or SIGTERM. Cleanup may finish after the
+test command returns. The image stays cached.
+
+On macOS, Linux and supported BSDs, a lock in the user's cache directory
+serializes MySQL test runs before VM detection. The helper can start an existing
+stopped VM and stops it afterward, including after a failed start. It leaves
+already running VMs alone. If the helper itself is killed, the next run on the
+same engine removes containers labeled with the same local owner ID. A VM may
+need manual shutdown in that case. On other platforms the suite uses running
+engines only and cleans up its own container without sweeping previous runs.
+
+If no runtime works, only MySQL tests are skipped. Set
+`QUERYMAN_REQUIRE_MYSQL=true` to fail those tests instead. The `-short` flag
+always skips them. Test failures after MySQL is ready and cleanup errors fail
+the run. The old `-host`, `-db`, `-user`, `-password` flags and
+`QUERYMAN_TEST_*` variables are no longer used to connect to external databases.
+
 # Working with stmt id #
 
 If you describe SQL in xml, you should define stmt id in xml too.
@@ -484,6 +525,56 @@ func queryWithMap() {
 
 ```
 
+## Scan into structs with `db` tags (v1.3.0)
+
+Set `UseDBTags` before calling `NewQueryman` to map result columns to exported
+fields by tag. The default is `false`, so existing applications can keep sharing
+structs with other libraries without changing how Queryman scans them.
+
+```go
+type Member struct {
+    ID    int64  `db:"member_no"`
+    Name  string `db:"member_name"`
+    Email string
+    Token string `db:"-"`
+}
+
+func loadMember(path, dsn string, id int64) (Member, error) {
+    pref := queryman.NewQuerymanPreference(path, dsn)
+    pref.UseDBTags = true
+    man, err := queryman.NewQueryman(pref)
+    if err != nil {
+        return Member{}, err
+    }
+    defer man.Close()
+
+    const q = "SELECT id AS member_no, name AS member_name, email FROM members WHERE id = ?"
+    var m Member
+    err = man.QueryRowWithStmt(q, id).Scan(&m)
+    return m, err
+}
+```
+
+Both `QueryRowResult.Scan(&m)` and `QueryResult.Scan(&m)` inside a `Next()`
+loop use these rules, including in transactions and context-aware queries.
+
+1. An explicit tag takes priority over the default field name. Matching uses
+   the result column name (including SQL aliases) and ignores case. Only the
+   part before the first comma is used, so `db:"member_name,omitempty"` maps
+   to `member_name` and `db:",omitempty"` keeps default name conversion.
+   Duplicate tags for a selected column return an error.
+2. Fields with no tag or `db:""` use the existing name conversion. For example,
+   `email` maps to `Email`. A renamed field only matches its tag.
+3. `db:"-"` excludes a field. On an embedded struct it also excludes all
+   promoted fields, even those with their own tags. Every selected column
+   still needs a destination. Selecting `token` in the example returns an error.
+4. Exported promoted fields can be scanned by tag or by default name.
+   Initialize embedded pointers before scanning their fields. With either
+   setting of `UseDBTags`, a nil embedded pointer on the selected field's path
+   returns an error and remains nil.
+
+Positional scans such as `Scan(&id, &name)` and SQL parameter binding are unchanged.
+
 # Dynamic SQL #
 
 queryman supports '<if>' tag for dynamic sql.
@@ -541,6 +632,7 @@ DriverName | string | "mysql" | database driver name
 ConnMaxLifetime | time.Duration | 60s | max connection life time while idling
 MaxIdleConns | int | 1 | max idle db connections
 MaxOpenConns | int | 10 | max open db connections
+UseDBTags | bool | false | use `db` tags for struct scans
 Debug | bool | false | debugging mode
 DebugLogger | queryman.Logger | queryman.defaultLogger | debug logger
 SlowQueryDuration | time.Duration | 0 | slow query checking time duration

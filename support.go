@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -232,25 +233,110 @@ func isInClause(sqlPrefix string) bool {
 }
 
 type StructureScanner struct {
-	scanIndex     int
-	fieldNameList []string
-	source        *reflect.Value
+	scanIndex int
+	fields    []scanField
+	source    *reflect.Value
 }
 
-func newStructureScanner(converter FieldNameConvertStrategy, columns []string, val *reflect.Value) *StructureScanner {
-	ss := &StructureScanner{}
-	ss.scanIndex = 0
-	ss.fieldNameList = make([]string, len(columns))
-	for i := 0; i < len(columns); i++ {
-		ss.fieldNameList[i] = converter.convertFieldName(strings.ToLower(columns[i]))
+type scanField struct {
+	name  string
+	index []int
+	tag   string
+}
+
+// dbTagConverter shares immutable field mappings across rows and transactions.
+type dbTagConverter struct {
+	FieldNameConvertStrategy
+	cache sync.Map // reflect.Type -> *dbTagFields
+}
+
+type dbTagFields struct {
+	byColumn map[string]scanField
+	byName   map[string]scanField
+}
+
+// VisibleFields includes promoted fields even when their parent is excluded.
+func scanTag(t reflect.Type, index []int) string {
+	var tag string
+	for _, i := range index {
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		f := t.Field(i)
+		tag, _, _ = strings.Cut(f.Tag.Get("db"), ",")
+		if tag == "-" {
+			break
+		}
+		t = f.Type
 	}
-	ss.source = val
-	return ss
+	return tag
+}
+
+func (c *dbTagConverter) fields(t reflect.Type) *dbTagFields {
+	if cached, ok := c.cache.Load(t); ok {
+		return cached.(*dbTagFields)
+	}
+	fields := &dbTagFields{byColumn: make(map[string]scanField), byName: make(map[string]scanField)}
+	for _, field := range reflect.VisibleFields(t) {
+		if !field.IsExported() {
+			continue
+		}
+		f := scanField{name: field.Name, index: field.Index, tag: scanTag(t, field.Index)}
+		fields.byName[f.name] = f
+		if f.tag == "" || f.tag == "-" {
+			continue
+		}
+		column := strings.ToLower(f.tag)
+		if _, exists := fields.byColumn[column]; exists {
+			fields.byColumn[column] = scanField{} // ambiguous column
+		} else {
+			fields.byColumn[column] = f
+		}
+	}
+	c.cache.Store(t, fields)
+	return fields
+}
+
+func newStructureScanner(converter FieldNameConvertStrategy, columns []string, val *reflect.Value) (*StructureScanner, error) {
+	var tags *dbTagFields
+	if c, ok := converter.(*dbTagConverter); ok {
+		tags = c.fields(val.Type())
+	}
+	ss := &StructureScanner{source: val, fields: make([]scanField, len(columns))}
+	for i, column := range columns {
+		key := strings.ToLower(column)
+		if tags == nil {
+			name := converter.convertFieldName(key)
+			field, _ := val.Type().FieldByName(name)
+			ss.fields[i] = scanField{name: name, index: field.Index}
+			continue
+		}
+		if f, ok := tags.byColumn[key]; ok {
+			if f.index == nil {
+				return nil, fmt.Errorf("duplicate db tag for column %q", column)
+			}
+			ss.fields[i] = f
+			continue
+		}
+		f, ok := tags.byName[converter.convertFieldName(key)]
+		if !ok {
+			return nil, fmt.Errorf("column %q has no matching struct field", column)
+		}
+		switch f.tag {
+		case "-":
+			return nil, fmt.Errorf("column %q cannot map to field %s excluded by db:%q", column, f.name, f.tag)
+		case "":
+			ss.fields[i] = f
+		default:
+			return nil, fmt.Errorf("column %q cannot map to field %s tagged as %q", column, f.name, f.tag)
+		}
+	}
+	return ss, nil
 }
 
 func (ss *StructureScanner) cloneScannerList() []interface{} {
-	scanners := make([]interface{}, len(ss.fieldNameList))
-	for i := 0; i < len(ss.fieldNameList); i++ {
+	scanners := make([]interface{}, len(ss.fields))
+	for i := 0; i < len(ss.fields); i++ {
 		scanners[i] = ss
 	}
 	return scanners
@@ -258,12 +344,17 @@ func (ss *StructureScanner) cloneScannerList() []interface{} {
 
 // Scan implements the Scanner interface.
 func (ss *StructureScanner) Scan(value interface{}) error {
-	fieldName := ss.fieldNameList[ss.scanIndex]
+	field := ss.fields[ss.scanIndex]
 	ss.scanIndex++
 
-	targetField := ss.source.FieldByName(fieldName)
-	if !targetField.IsValid() || !targetField.CanInterface() {
-		return fmt.Errorf("field %s is not exist or settable", fieldName)
+	// FieldByName panics when a promoted field crosses a nil embedded
+	// pointer. Return an error inside Rows.Scan so it can release its lock.
+	targetField, err := ss.source.FieldByIndexErr(field.index)
+	if err != nil {
+		return fmt.Errorf("cannot scan field %s: %w", field.name, err)
+	}
+	if field.index == nil || !targetField.CanSet() {
+		return fmt.Errorf("field %s is not exist or settable", field.name)
 	}
 
 	dest := targetField.Addr().Interface()

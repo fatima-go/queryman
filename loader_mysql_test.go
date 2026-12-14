@@ -51,8 +51,8 @@ var testData = []byte(`
 </query>
 `)
 
-// go test -v -db=local -user=local -password=angel -host=127.0.0.1:3306
 func TestLoaderSimple(t *testing.T) {
+	firstID := ifClauseSeq
 	queryNormalizer = newNormalizer("mysql")
 
 	stmtList = make([]QueryStatement, 0)
@@ -113,7 +113,7 @@ func TestLoaderSimple(t *testing.T) {
 	if teststmt.Id != "selectWhere" {
 		t.Fatalf("invalid second stmt id : %s", teststmt.Id)
 	}
-	expect := fmt.Sprintf(string(expect1), ifClauseWrappingKey, ifClauseWrappingKey, ifClauseWrappingKey, ifClauseWrappingKey, ifClauseWrappingKey, ifClauseWrappingKey)
+	expect := fmt.Sprintf(string(expect1), ifClauseWrappingKey, firstID, firstID+1, firstID+2)
 	if teststmt.Query != expect {
 		t.Fatalf("invalid second stmt query : expect=[%s], query=[%s]", expect, teststmt.Query)
 	}
@@ -153,9 +153,9 @@ func TestLoaderSimple(t *testing.T) {
 
 var expect1 = []byte(`SELECT 1 FROM city
 		WHERE a={varA}
-		 %s0%s
-		 %s1%s
-		 %s2%s
+		 %[1]s%[2]d%[1]s
+		 %[1]s%[3]d%[1]s
+		 %[1]s%[4]d%[1]s
 		AND c={varC}`)
 
 func TestLoaderComplicated(t *testing.T) {
