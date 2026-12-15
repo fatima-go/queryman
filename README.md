@@ -100,7 +100,9 @@ same engine removes containers labeled with the same local owner ID. A VM may
 need manual shutdown in that case. On other platforms the suite uses running
 engines only and cleans up its own container without sweeping previous runs.
 
-If no runtime works, only MySQL tests are skipped. Set
+If stopping a VM fails, the helper checks its status. It proceeds only if
+the VM is confirmed stopped. If the cache lock is unavailable or no runtime
+works, only MySQL tests are skipped. Set
 `QUERYMAN_REQUIRE_MYSQL=true` to fail those tests instead. The `-short` flag
 always skips them. Test failures after MySQL is ready and cleanup errors fail
 the run. The old `-host`, `-db`, `-user`, `-password` flags and
@@ -588,9 +590,8 @@ that remain after removing the conditional blocks.
   become active automatically. Use a named field such as `Email sql.NullString`
   for a nullable column. Embedding `sql.NullString` anonymously can make the
   entire struct implement `driver.Valuer`. Queryman then treats it as a scalar
-  and skips struct mapping. In particular, passing such a value to Bulk
-  `AddBatch` can return no error without adding a row. Use a named field
-  in a record instead.
+  and skips struct mapping. Bulk `AddBatch` now returns an error for this
+  scalar input. Use a named field in a record instead.
 - `db:"-"` excludes a field in both directions, including its Go name. On an
   embedded struct it also excludes promoted fields. Another field can still
   explicitly declare that alias. A nil embedded pointer causes an error only
@@ -616,8 +617,16 @@ same expansion. Only one placeholder per statement can expand to multiple
 values. A scalar still binds as one value. In `IN ({A}, {B})` the first
 placeholder can expand and the second is an ordinary parameter.
 
-A nil or empty list returns an error before the query runs, even when another
-condition could match rows. A non-empty list may contain an explicit NULL.
+As in v1.2, only spaces and line breaks (CR/LF) may separate `IN`, the
+opening parenthesis and the first placeholder for expansion. Tabs or block
+comments in either gap keep the placeholder scalar. For example, a map
+value `[]byte("12")` binds as one value in `IN (/*id*/{Id})` but expands
+to 49 and 50 in `IN ({Id})`. Use a string or integer for a single ID.
+Debug logs show the SQL after expansion.
+
+For an expandable placeholder, a nil or empty list returns an error before
+the query runs, even when another condition could match rows.
+A non-empty list may contain an explicit NULL.
 A nil pointer passed as the top-level parameter returns `queryman.ErrNilPtr`.
 To bind SQL NULL for an ordinary parameter, set a map key or struct field
 explicitly. Earlier versions could substitute NULL for a missing map key or struct field when the
@@ -645,6 +654,15 @@ the number of rows and parameters. A failed Bulk `AddBatch` with struct or map
 rows leaves previously added batches intact. The nil pointer sentinel remains
 directly comparable with `queryman.ErrNilPtr`.
 
+For positional Bulk rows, use a nested list such as
+`bulk.AddBatch([][]any{{1, "one"}, {2, "two"}})`. Check the returned error.
+Flat inputs such as `bulk.AddBatch(1, "one")` or `bulk.AddBatch([]any{1, "one"})`
+previously succeeded without adding a row and now return an error.
+Executing a parameterized Bulk INSERT with no rows also returns an error.
+An INSERT with no placeholders can still execute without a batch.
+
+If the context is canceled while binding multiple named rows, `QueryError.Op`
+is `"bind"`. Use `errors.Is` to check for cancellation or deadline expiry.
 Driver value conversion and SQL execution can still fail after earlier rows
 have been written. Use a transaction when all rows must succeed together.
 
