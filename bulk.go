@@ -42,7 +42,6 @@ func newQuerymanBulk(sqlProxy SqlProxy, stmt QueryStatement) *querymanBulk {
 	b.sqlProxy = sqlProxy
 	b.stmt = stmt
 	b.params = make([]interface{}, 0)
-	stmt.HasCondition()
 	return b
 }
 
@@ -105,6 +104,9 @@ func (b *querymanBulk) ExecuteContext(ctx context.Context) (sql.Result, error) {
 }
 
 func (b *querymanBulk) executeInsert(ctx context.Context) (sql.Result, error) {
+	if b.execCount == 0 && len(b.stmt.columnMention) > 0 {
+		return nil, b.stmt.bindErrorf("bulk insert requires at least one row")
+	}
 	bulkInsertQuery := findValuesClauseInInsert(b.stmt.Query)
 	sql := bulkInsertQuery.buildMultiValueQuery(b.execCount)
 	start := time.Now()
@@ -178,7 +180,7 @@ func (b *querymanBulk) addWithList(args []interface{}) error {
 		return fmt.Errorf("binding parameter count mismatch. defined=%d, args=%d", len(b.stmt.columnMention), len(args))
 	}
 
-	return nil
+	return b.stmt.bindErrorf("unsupported positional bulk arguments: pass a struct, a map, or a nested list of rows")
 }
 
 func (b *querymanBulk) addWithNestedList(args []interface{}) error {

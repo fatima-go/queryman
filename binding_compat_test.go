@@ -321,8 +321,8 @@ func TestEmbeddedValuerKeepsScalarBehavior(t *testing.T) {
 	}
 	// The scalar path does not enqueue a struct row. Only the named-field
 	// record below should contribute a value to the generated INSERT.
-	if err = b.AddBatch(in); err != nil {
-		t.Fatal(err)
+	if err = b.AddBatch(in); err == nil {
+		t.Fatal("scalar Valuer accepted as a row")
 	}
 	if err = b.AddBatch(record{in.NullInt64, in.Id}); err != nil {
 		t.Fatal(err)
@@ -368,4 +368,39 @@ func TestRejectedINDoesNotRecordExecution(t *testing.T) {
 	if len(man.execRecordChan) != 1 {
 		t.Fatal("missing execution record")
 	}
+}
+
+func TestBulkRejectsDroppedArguments(t *testing.T) {
+	man := newScanManager(t, nil)
+	b, err := man.CreateBulkWithStmt("INSERT INTO t(id,f) VALUES ({Id},{F})")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.Execute(); err == nil {
+		t.Fatal("empty parameterized bulk accepted")
+	}
+	assertNoDBCalls(t)
+	if err = b.AddBatch(map[string]any{"Id": 1, "F": 2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]any{{3, 4}, {[]any{3, 4}}, {[]int{3, 4}}} {
+		if err = b.AddBatch(args...); err == nil {
+			t.Fatalf("dropped %#v", args)
+		}
+	}
+	if err = b.AddBatch([][]int{{5, 6}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertBoundSQL(t, "INSERT INTO t(id,f) VALUES (?,?),(?,?)", int64(1), int64(2), int64(5), int64(6))
+	static, err := man.CreateBulkWithStmt("INSERT INTO t(id) VALUES (7)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = static.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	assertBoundSQL(t, "INSERT INTO t(id) VALUES (7)")
 }
