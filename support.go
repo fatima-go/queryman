@@ -26,8 +26,10 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -218,39 +220,137 @@ func (n *UserQueryNormalizer) resolveHolding(query string) string {
 	return buffer.String()
 }
 
+// Keep the v1.2 separators. Accepting tabs or comments here could turn
+// a scalar []byte into multiple IN values and update different rows.
 func isInClause(sqlPrefix string) bool {
-	s := strings.Replace(sqlPrefix, " ", "", -1)
-	s = strings.Replace(s, "\n", "", -1)
-	s = strings.Replace(s, "\r", "", -1)
-	if len(s) < 3 {
+	const separators = " \r\n"
+	s, ok := strings.CutSuffix(strings.TrimRight(sqlPrefix, separators), "(")
+	if !ok {
 		return false
 	}
-	if strings.ToUpper(s[len(s)-3:]) == "IN(" {
-		return true
+	s = strings.TrimRight(s, separators)
+	if len(s) < 2 || !strings.EqualFold(s[len(s)-2:], "IN") {
+		return false
 	}
-	return false
+	// Match the keyword, not a suffix of MIN, SIN or an identifier.
+	prev, _ := utf8.DecodeLastRuneInString(s[:len(s)-2])
+	return prev != '_' && prev != '$' && !unicode.IsLetter(prev) && !unicode.IsDigit(prev)
 }
 
 type StructureScanner struct {
-	scanIndex     int
-	fieldNameList []string
-	source        *reflect.Value
+	scanIndex int
+	fields    []structField
+	source    *reflect.Value
 }
 
-func newStructureScanner(converter FieldNameConvertStrategy, columns []string, val *reflect.Value) *StructureScanner {
-	ss := &StructureScanner{}
-	ss.scanIndex = 0
-	ss.fieldNameList = make([]string, len(columns))
-	for i := 0; i < len(columns); i++ {
-		ss.fieldNameList[i] = converter.convertFieldName(strings.ToLower(columns[i]))
+type structField struct {
+	name  string
+	index []int
+	tag   string
+}
+
+// Cache only immutable metadata, never values from individual calls.
+var structFields sync.Map // reflect.Type -> *dbTagFields
+
+type dbTagFields struct {
+	byTag  map[string]structField
+	byName map[string]structField
+}
+
+// VisibleFields includes promoted fields even when their parent is excluded.
+func scanTag(t reflect.Type, index []int) string {
+	var tag string
+	for _, i := range index {
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		f := t.Field(i)
+		tag, _, _ = strings.Cut(f.Tag.Get("db"), ",")
+		if tag == "-" {
+			break
+		}
+		t = f.Type
 	}
-	ss.source = val
-	return ss
+	return tag
+}
+
+func fieldsFor(t reflect.Type) *dbTagFields {
+	if cached, ok := structFields.Load(t); ok {
+		return cached.(*dbTagFields)
+	}
+	fields := &dbTagFields{byTag: make(map[string]structField), byName: make(map[string]structField)}
+	for _, field := range reflect.VisibleFields(t) {
+		if !field.IsExported() {
+			continue
+		}
+		f := structField{name: field.Name, index: field.Index, tag: scanTag(t, field.Index)}
+		fields.byName[f.name] = f
+		if f.tag == "" || f.tag == "-" {
+			continue
+		}
+		column := strings.ToLower(f.tag)
+		if _, exists := fields.byTag[column]; exists {
+			fields.byTag[column] = structField{} // ambiguous column
+		} else {
+			fields.byTag[column] = f
+		}
+	}
+	cached, _ := structFields.LoadOrStore(t, fields)
+	return cached.(*dbTagFields)
+}
+
+// Scan converts the column name first. Binding uses the exact Go name.
+// Both accept the same case-insensitive tag aliases.
+func (fields *dbTagFields) resolve(kind, key, name string) (structField, error) {
+	field, named := fields.byName[name]
+	tagged, alias := fields.byTag[strings.ToLower(key)]
+	if alias {
+		if tagged.index == nil {
+			return structField{}, fmt.Errorf("duplicate db tag for %s %q", kind, key)
+		}
+		if named && field.tag != "-" && field.name != tagged.name {
+			return structField{}, fmt.Errorf("ambiguous %s %q: matches fields %s and %s", kind, key, field.name, tagged.name)
+		}
+		return tagged, nil
+	}
+	if !named {
+		return structField{}, fmt.Errorf("%s %q has no matching struct field", kind, key)
+	}
+	if field.tag == "-" {
+		return structField{}, fmt.Errorf("%s %q cannot map to field %s excluded by db:%q", kind, key, name, field.tag)
+	}
+	return field, nil
+}
+
+func newStructureScanner(converter FieldNameConvertStrategy, columns []string, val *reflect.Value) (*StructureScanner, error) {
+	fields := fieldsFor(val.Type())
+	ss := &StructureScanner{source: val, fields: make([]structField, len(columns))}
+	type mapping struct {
+		column string
+		viaTag bool
+	}
+	seen := make(map[string]mapping, len(columns))
+	for i, column := range columns {
+		name := converter.convertFieldName(strings.ToLower(column))
+		field, err := fields.resolve("column", column, name)
+		if err != nil {
+			return nil, err
+		}
+		// Preserve v1.2 column order, including NULL and sql.Scanner handling,
+		// when every column already resolved to this field without a tag.
+		viaTag := name != field.name
+		if prev, ok := seen[field.name]; ok && (prev.viaTag || viaTag) {
+			return nil, fmt.Errorf("columns %q and %q both map to field %s", prev.column, column, field.name)
+		}
+		seen[field.name] = mapping{column: column, viaTag: viaTag}
+		ss.fields[i] = field
+	}
+	return ss, nil
 }
 
 func (ss *StructureScanner) cloneScannerList() []interface{} {
-	scanners := make([]interface{}, len(ss.fieldNameList))
-	for i := 0; i < len(ss.fieldNameList); i++ {
+	scanners := make([]interface{}, len(ss.fields))
+	for i := 0; i < len(ss.fields); i++ {
 		scanners[i] = ss
 	}
 	return scanners
@@ -258,12 +358,17 @@ func (ss *StructureScanner) cloneScannerList() []interface{} {
 
 // Scan implements the Scanner interface.
 func (ss *StructureScanner) Scan(value interface{}) error {
-	fieldName := ss.fieldNameList[ss.scanIndex]
+	field := ss.fields[ss.scanIndex]
 	ss.scanIndex++
 
-	targetField := ss.source.FieldByName(fieldName)
-	if !targetField.IsValid() || !targetField.CanInterface() {
-		return fmt.Errorf("field %s is not exist or settable", fieldName)
+	// FieldByName panics when a promoted field crosses a nil embedded
+	// pointer. Return an error inside Rows.Scan so it can release its lock.
+	targetField, err := ss.source.FieldByIndexErr(field.index)
+	if err != nil {
+		return fmt.Errorf("cannot scan field %s: %w", field.name, err)
+	}
+	if !targetField.CanSet() {
+		return fmt.Errorf("field %s is not exist or settable", field.name)
 	}
 
 	dest := targetField.Addr().Interface()

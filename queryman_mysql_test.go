@@ -21,22 +21,15 @@
 package queryman
 
 import (
-	"bytes"
 	"database/sql"
 	"errors"
-	"flag"
 	"fmt"
 	"github.com/go-sql-driver/mysql"
-	"io/ioutil"
 	"log"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-)
-
-const (
-	xmlFilePrefix = "query."
 )
 
 const (
@@ -52,21 +45,9 @@ const (
 	sqlSelectCityWithIf       = "SelectCityWithIf"
 )
 
-const (
-	statusDisconnected = iota
-	statusNoTable
-	statusReady
-)
-
 var (
 	errNoMoreData = errors.New("no more data")
 )
-
-var querymanStatus uint8 = statusDisconnected
-
-var sourceName string
-var xmlFile string
-var queryManager *QueryMan
 
 type City struct {
 	Id         int
@@ -76,34 +57,6 @@ type City struct {
 	Percentage float32
 	CreateTime time.Time
 	UpdateTime time.Time
-}
-
-// go test -v -db=local -user=local -password=angel -host=127.0.0.1:3306
-func TestMain(m *testing.M) {
-	prepareSourceName()
-
-	var err error
-	xmlFile, err = prepareXmlFile()
-	if err != nil {
-		fmt.Printf("fail to prepare sample xml file : %s", err.Error())
-		return
-	}
-
-	code := m.Run()
-	os.Remove(xmlFile)
-	os.Exit(code)
-}
-
-func prepareSourceName() {
-	dbName := flag.String("db", "mmate", "database name")
-	userName := flag.String("user", "mmate", "Username")
-	password := flag.String("password", "angel", "passsword")
-	host := flag.String("host", "127.0.0.1:3306", "ip and port")
-
-	flag.Parse()
-
-	sourceName = fmt.Sprintf("%s:%s@tcp(%s)/%s?autocommit=true&timeout=10s&readTimeout=10s&loc=Asia%%2Fseoul&writeTimeout=1s&parseTime=true&charset=utf8mb4,utf8",
-		*userName, *password, *host, *dbName)
 }
 
 var xmlSample = []byte(`
@@ -184,136 +137,88 @@ create table city (
 </query>
 `)
 
-func prepareXmlFile() (string, error) {
-	tempDir := os.TempDir()
-	clearPreviousXmlFiles(tempDir, "*.xml")
-
-	file, _ := ioutil.TempFile(tempDir, xmlFilePrefix)
-	xmlFile := file.Name() + ".xml"
-	os.Rename(file.Name(), xmlFile)
-
-	err := ioutil.WriteFile(xmlFile, []byte(xmlSample), 0644)
+func newMySQLManager(t *testing.T) *QueryMan {
+	t.Helper()
+	dsn := integrationDSN(t, "autocommit=true&timeout=10s&readTimeout=10s&loc=Asia%2FSeoul&writeTimeout=1s&parseTime=true&charset=utf8mb4,utf8")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "query.xml"), xmlSample, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pref := NewQuerymanPreference(dir, dsn)
+	pref.ConnMaxLifetime = 10 * time.Second
+	man, err := NewQueryman(pref)
 	if err != nil {
-		return xmlFile, err
+		t.Fatal(err)
 	}
-
-	return xmlFile, nil
-}
-
-func clearPreviousXmlFiles(path string, fileset string) {
-	var buffer bytes.Buffer
-	buffer.WriteString(path)
-	buffer.WriteRune(filepath.Separator)
-	buffer.WriteString(fileset)
-	matches, err := filepath.Glob(buffer.String())
-	if err != nil {
-		return
-	}
-
-	for _, v := range matches {
-		os.Remove(v)
-	}
-}
-
-// func(stmtId string, start time.Time, elapsed time.Duration)
-func loggingSlowQuery(stmtId string, start time.Time, elapsed time.Duration) {
-	fmt.Printf("slowQuery : stmtId=%s\n", stmtId)
+	t.Cleanup(func() { man.Close() })
+	return man
 }
 
 func TestConnection(t *testing.T) {
-	path := filepath.Dir(xmlFile)
-	pref := NewQuerymanPreference(path, sourceName)
-	pref.ConnMaxLifetime = time.Duration(time.Second * 10)
-	pref.Fileset = xmlFilePrefix + "*.xml"
-	pref.Debug = false
-	pref.SlowQueryDuration = time.Second * 10
-	pref.SlowQueryFunc = loggingSlowQuery
-
-	man, err := NewQueryman(pref)
-	if err != nil {
-		t.Errorf("fail to create queryman : %s\n", err.Error())
-		return
+	if err := newMySQLManager(t).db.Ping(); err != nil {
+		t.Fatal(err)
 	}
-	querymanStatus = statusNoTable
-	queryManager = man
 }
 
 func TestDDL(t *testing.T) {
-	if querymanStatus == statusDisconnected {
-		t.Error("querymanager is not ready")
-		return
-	}
-
-	err := dropAndCreateTable()
-	if err != nil {
-		t.Error(err.Error())
-		return
-	}
-
-	querymanStatus = statusReady
+	setupMySQL(t)
 }
 
-func dropAndCreateTable() error {
-	err := dropCityTable()
+func dropAndCreateTable(queryManager *QueryMan) error {
+	err := dropCityTable(queryManager)
 	if err != nil {
 		return fmt.Errorf("fail to execute(%s) : %s\n", sqlDropCityTable, err.Error())
 	}
 
-	err = createCityTable()
+	err = createCityTable(queryManager)
 	if err != nil {
 		return fmt.Errorf("fail to execute(%s) : %s\n", sqlCreateCityTable, err.Error())
 	}
 
-	err = dropAlbumTable()
+	err = dropAlbumTable(queryManager)
 	if err != nil {
-		return fmt.Errorf("fail to execute(%s) : %s\n", sqlDropCityTable, err.Error())
+		return fmt.Errorf("fail to execute(%s) : %s\n", sqlDropAlbumTable, err.Error())
 	}
 
-	err = createAlbumTable()
+	err = createAlbumTable(queryManager)
 	if err != nil {
-		return fmt.Errorf("fail to execute(%s) : %s\n", sqlCreateCityTable, err.Error())
+		return fmt.Errorf("fail to execute(%s) : %s\n", sqlCreateAlbumTable, err.Error())
 	}
 
 	return nil
 }
 
-func dropCityTable() error {
+func dropCityTable(queryManager *QueryMan) error {
 	_, err := queryManager.Execute()
 	return err
 }
 
-func createCityTable() error {
+func createCityTable(queryManager *QueryMan) error {
 	_, err := queryManager.Execute()
 	return err
 }
 
-func dropAlbumTable() error {
+func dropAlbumTable(queryManager *QueryMan) error {
 	_, err := queryManager.Execute()
 	return err
 }
 
-func createAlbumTable() error {
+func createAlbumTable(queryManager *QueryMan) error {
 	_, err := queryManager.Execute()
 	return err
 }
 
-func setup() {
-	if querymanStatus < statusReady {
-		panic("querymanager is not ready")
+func setupMySQL(t *testing.T) *QueryMan {
+	t.Helper()
+	queryManager := newMySQLManager(t)
+	if err := dropAndCreateTable(queryManager); err != nil {
+		t.Fatal(err)
 	}
-
-	err := dropAndCreateTable()
-	if err != nil {
-		panic(fmt.Sprintf("%s", err.Error()))
-	}
+	return queryManager
 }
 
 func TestQueryUnknownStatementId(t *testing.T) {
-	if querymanStatus < statusReady {
-		t.Error("querymanager is not ready")
-		return
-	}
-
+	queryManager := newMySQLManager(t)
 	_, err := queryManager.Execute("UnknownSomethingStatement")
 	if err == nil {
 		t.Error("queryManager report statement found")
@@ -321,7 +226,7 @@ func TestQueryUnknownStatementId(t *testing.T) {
 }
 
 func TestInsertBareParams(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	result, err := queryManager.ExecuteWithStmt(sqlInsertCity, "bare param", 42, true, 40.0, time.Now(), nil)
 	if err != nil {
@@ -342,7 +247,7 @@ func TestInsertBareParams(t *testing.T) {
 }
 
 func TestInsertSlice(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	args := make([]interface{}, 0)
 	args = append(args, "slice name")
@@ -370,7 +275,7 @@ func TestInsertSlice(t *testing.T) {
 }
 
 func TestInsertSlicePtr(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	args := make([]interface{}, 0)
 	args = append(args, "slice ptr")
@@ -398,7 +303,7 @@ func TestInsertSlicePtr(t *testing.T) {
 }
 
 func TestInsertObject(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	city := createCity()
 
@@ -421,7 +326,7 @@ func TestInsertObject(t *testing.T) {
 }
 
 func TestInsertObjectPtr(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	city := createCity()
 	city.Name = "ptr test"
@@ -444,7 +349,7 @@ func TestInsertObjectPtr(t *testing.T) {
 }
 
 func TestInsertMap(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	args := make(map[string]interface{})
 	args["Name"] = "map name"
@@ -473,7 +378,7 @@ func TestInsertMap(t *testing.T) {
 }
 
 func TestInsertNullableSlice(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	args := make([]interface{}, 0)
 	args = append(args, sql.NullString{String: "test_city"})
@@ -502,7 +407,7 @@ func TestInsertNullableSlice(t *testing.T) {
 }
 
 func TestInsertNestedSlice(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	params := make([][]interface{}, 0)
 
@@ -546,7 +451,7 @@ func TestInsertNestedSlice(t *testing.T) {
 }
 
 func TestInsertNestedMap(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	params := make([]map[string]interface{}, 0)
 	insertingCount := 5
@@ -588,7 +493,7 @@ func TestInsertNestedMap(t *testing.T) {
 }
 
 func TestInsertNestedObject(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	params := make([]interface{}, 0)
 	insertingCount := 5
@@ -623,7 +528,7 @@ func TestInsertNestedObject(t *testing.T) {
 }
 
 func TestInsertNestedObjectPtr(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	params := make([]interface{}, 0)
 	insertingCount := 5
@@ -659,7 +564,7 @@ func TestInsertNestedObjectPtr(t *testing.T) {
 }
 
 func TestTransactionInsert(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	city := createCity()
 	tx, err := queryManager.Begin()
@@ -695,7 +600,7 @@ func TestTransactionInsert(t *testing.T) {
 }
 
 func TestQueryButNoMoreData(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	result := queryManager.QueryWithStmt(sqlSelectCityWithName, "slice name") // time is null
 	if result.GetError() != nil {
@@ -713,7 +618,7 @@ func TestQueryButNoMoreData(t *testing.T) {
 }
 
 func TestQueryInClauseDelete(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	queryManager.ExecuteWithStmt(sqlInsertCity, "seoul", 42, true, 40.0, time.Now(), nil)
 	queryManager.ExecuteWithStmt(sqlInsertCity, "pusan", 43, true, 40.0, time.Now(), nil)
@@ -736,7 +641,7 @@ func TestQueryInClauseDelete(t *testing.T) {
 	}
 }
 func TestQueryInClauseWithList1(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	queryManager.ExecuteWithStmt(sqlInsertCity, "seoul", 42, true, 40.0, time.Now(), nil)
 	queryManager.ExecuteWithStmt(sqlInsertCity, "pusan", 43, true, 40.0, time.Now(), nil)
@@ -783,7 +688,7 @@ func TestQueryInClauseWithList1(t *testing.T) {
 }
 
 func TestQueryInClauseWithList2(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	queryManager.ExecuteWithStmt(sqlInsertCity, "seoul", 42, true, 40.0, time.Now(), nil)
 	queryManager.ExecuteWithStmt(sqlInsertCity, "pusan", 43, true, 40.0, time.Now(), nil)
@@ -830,7 +735,7 @@ func TestQueryInClauseWithList2(t *testing.T) {
 }
 
 func TestQueryInClauseWithMap(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	queryManager.ExecuteWithStmt(sqlInsertCity, "seoul", 42, true, 40.0, time.Now(), nil)
 	queryManager.ExecuteWithStmt(sqlInsertCity, "pusan", 43, true, 40.0, time.Now(), nil)
@@ -879,7 +784,7 @@ func TestQueryInClauseWithMap(t *testing.T) {
 }
 
 func TestQueryOneObject(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "bare param", 42, true, 40.0, time.Now(), nil)
@@ -910,7 +815,7 @@ func TestQueryOneObject(t *testing.T) {
 }
 
 func TestQueryRowBare(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "sample_city", 42, true, 40.0, time.Now(), time.Now())
@@ -933,7 +838,7 @@ func TestQueryRowBare(t *testing.T) {
 }
 
 func TestQueryRowStruct(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "unexported_field", 42, true, 40.0, time.Now(), time.Now())
@@ -965,7 +870,7 @@ func TestQueryRowStruct(t *testing.T) {
 }
 
 func TestQueryBare(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "unexported_field", 42, true, 40.0, time.Now(), time.Now())
@@ -1009,7 +914,7 @@ func TestQueryBare(t *testing.T) {
 }
 
 func TestQueryWithMap(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "map_name", 42, true, 40.0, time.Now(), time.Now())
@@ -1047,7 +952,7 @@ func TestQueryWithMap(t *testing.T) {
 }
 
 func TestQueryNullAndSkipSetting(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "nullable", nil, nil, nil, nil, nil)
@@ -1088,7 +993,7 @@ func TestQueryNullAndSkipSetting(t *testing.T) {
 }
 
 func TestQueryNullScanning(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "nullable", nil, nil, nil, nil, nil)
@@ -1129,7 +1034,7 @@ func TestQueryNullScanning(t *testing.T) {
 }
 
 func TestSelectCityWithIf(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	// insert sample
 	_, err := queryManager.ExecuteWithStmt(sqlInsertCity, "map_name", 42, true, 40.0, time.Now(), time.Now())
@@ -1178,7 +1083,7 @@ func TestSelectCityWithIf(t *testing.T) {
 }
 
 func TestSelectNoRows(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	type NullableCity struct {
 		Id         sql.NullInt64
@@ -1214,7 +1119,7 @@ func createCity() City {
 }
 
 func TestUpsertAlbum(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	list := make([]AlbumData, 0)
 
@@ -1225,7 +1130,7 @@ func TestUpsertAlbum(t *testing.T) {
 	list = append(list, AlbumData{Id: 500, Score: 7})
 	list = append(list, AlbumData{Id: 100, Score: 12})
 
-	affected, err := upsertAlbum(list)
+	affected, err := upsertAlbum(queryManager, list)
 	if err != nil {
 		t.Fatalf("fail to UpsertAlbum : %s", err.Error())
 	}
@@ -1234,7 +1139,7 @@ func TestUpsertAlbum(t *testing.T) {
 	}
 }
 
-func upsertAlbum(list []AlbumData) (int, error) {
+func upsertAlbum(queryManager *QueryMan, list []AlbumData) (int, error) {
 	b, err := queryManager.CreateBulk()
 	if err != nil {
 		return 0, err
@@ -1260,7 +1165,7 @@ type AlbumData struct {
 }
 
 func TestBatchInsert(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	list := make([]AlbumData, 0)
 
@@ -1270,7 +1175,7 @@ func TestBatchInsert(t *testing.T) {
 	list = append(list, AlbumData{Id: 400, Score: 18})
 	list = append(list, AlbumData{Id: 500, Score: 17})
 
-	affected, err := insertAlbum(list)
+	affected, err := insertAlbum(queryManager, list)
 	if err != nil {
 		t.Fatalf("fail to insertAlbum : %s", err.Error())
 	}
@@ -1278,7 +1183,7 @@ func TestBatchInsert(t *testing.T) {
 		t.Fatalf("with %d, but %d", 5, affected)
 	}
 
-	count := selectAlbumCount()
+	count := selectAlbumCount(queryManager)
 	if count != 5 {
 		t.Fatalf("with %d, but %d", 5, count)
 	}
@@ -1304,14 +1209,14 @@ func TestBatchInsert(t *testing.T) {
 		t.Fatalf("with %d, but %d", 2, affected)
 	}
 
-	count = selectAlbumCount()
+	count = selectAlbumCount(queryManager)
 	if count != 7 {
 		t.Fatalf("with %d, but %d", 7, count)
 	}
 }
 
 func TestBatchInsertWithMap(t *testing.T) {
-	setup()
+	queryManager := setupMySQL(t)
 
 	bulk, err := queryManager.CreateBulkWithStmt("insertAlbum")
 	if err != nil {
@@ -1334,28 +1239,13 @@ func TestBatchInsertWithMap(t *testing.T) {
 		t.Fatalf("with %d, but %d", 11, affected)
 	}
 
-	count := selectAlbumCount()
+	count := selectAlbumCount(queryManager)
 	if count != 11 {
 		t.Fatalf("with %d, but %d", 11, count)
 	}
 }
 
-func updateAlbum(list []AlbumData) error {
-	b, err := queryManager.CreateBulk()
-	if err != nil {
-		return err
-	}
-
-	err = b.AddBatch(list)
-	if err != nil {
-		return err
-	}
-
-	_, err = b.Execute()
-	return err
-}
-
-func insertAlbum(list []AlbumData) (int, error) {
+func insertAlbum(queryManager *QueryMan, list []AlbumData) (int, error) {
 	b, err := queryManager.CreateBulk()
 	if err != nil {
 		return 0, err
@@ -1375,22 +1265,7 @@ func insertAlbum(list []AlbumData) (int, error) {
 	return int(affected), err
 }
 
-func updateAlbumPtr(list []*AlbumData) error {
-	b, err := queryManager.CreateBulkWithStmt("updateAlbum")
-	if err != nil {
-		return err
-	}
-
-	err = b.AddBatch(list)
-	if err != nil {
-		return err
-	}
-
-	_, err = b.Execute()
-	return err
-}
-
-func selectAlbumCount() int {
+func selectAlbumCount(queryManager *QueryMan) int {
 	count := 0
 	err := queryManager.QueryRow().Scan(&count)
 	if err != nil {
