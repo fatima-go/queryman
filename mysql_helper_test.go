@@ -61,7 +61,7 @@ func startTestMySQL(t *testing.T) (string, func() error, error) {
 	cleanup := func() error { in.Close(); return cmd.Wait() }
 	var reply mysqlReply
 	if err = json.NewDecoder(out).Decode(&reply); err != nil {
-		return "", cleanup, err
+		return "", cleanup, fmt.Errorf("MySQL helper response failed (see stderr): %w", err)
 	}
 	if reply.Failure != "" {
 		return "", cleanup, errors.New(reply.Failure)
@@ -77,7 +77,7 @@ func serveMySQL() error {
 	go func() { io.Copy(io.Discard, os.Stdin); cancel() }()
 	owner, unlock, err := lockMySQL(ctx)
 	if err != nil {
-		return err
+		return json.NewEncoder(os.Stdout).Encode(mysqlReply{Failure: "MySQL test lock: " + err.Error()})
 	}
 	defer unlock()
 	reply, cleanup, err := tryMySQL(ctx, owner, mysqlRuntimes())

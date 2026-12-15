@@ -66,7 +66,26 @@ func (cli containerCLI) run(timeout time.Duration, args ...string) (string, erro
 
 type mysqlRuntime struct {
 	cli         containerCLI
+	isStopped   func() bool
 	start, stop containerCLI // only for an existing, stopped VM
+}
+
+func limaStatus(instance string) string {
+	status, _ := containerCLI{"limactl"}.run(5*time.Second, "list", "--format", "{{.Name}} {{.Status}}", instance)
+	return status
+}
+
+type colimaProfile struct{ Name, Status, Runtime string }
+
+func defaultColima() colimaProfile {
+	profiles, _ := containerCLI{"colima"}.run(5*time.Second, "list", "--json")
+	for _, line := range strings.Split(profiles, "\n") {
+		var profile colimaProfile
+		if json.Unmarshal([]byte(line), &profile) == nil && profile.Name == "default" {
+			return profile
+		}
+	}
+	return colimaProfile{}
 }
 
 func mysqlRuntimes() []mysqlRuntime {
@@ -76,23 +95,19 @@ func mysqlRuntimes() []mysqlRuntime {
 	if instance == "" {
 		instance = "default"
 	}
-	status, _ := containerCLI{"limactl"}.run(5*time.Second, "list", "--format", "{{.Name}} {{.Status}}", instance)
+	status := limaStatus(instance)
 	if status == instance+" Running" || status == instance+" Stopped" {
 		vm := mysqlRuntime{cli: containerCLI{"limactl", "shell", instance, "nerdctl"}}
 		if status == instance+" Stopped" {
 			vm.start = containerCLI{"limactl", "start", "--tty=false", instance}
 			vm.stop = containerCLI{"limactl", "stop", instance}
+			vm.isStopped = func() bool { return limaStatus(instance) == instance+" Stopped" }
 		}
 		runtimes = append(runtimes, vm)
 	}
 
 	// Colima manages a separate Lima instance and can use Docker or containerd.
-	profiles, _ := containerCLI{"colima"}.run(5*time.Second, "list", "--json")
-	for _, line := range strings.Split(profiles, "\n") {
-		var profile struct{ Name, Status, Runtime string }
-		if json.Unmarshal([]byte(line), &profile) != nil || profile.Name != "default" {
-			continue
-		}
+	if profile := defaultColima(); profile.Name != "" {
 		engine := "docker"
 		if profile.Runtime == "containerd" {
 			engine = "nerdctl"
@@ -101,6 +116,7 @@ func mysqlRuntimes() []mysqlRuntime {
 		if profile.Status == "Stopped" {
 			vm.start = containerCLI{"colima", "start", "--activate=false"}
 			vm.stop = containerCLI{"colima", "stop"}
+			vm.isStopped = func() bool { return defaultColima().Status == "Stopped" }
 		}
 		runtimes = append(runtimes, vm)
 	}
@@ -144,6 +160,11 @@ func (r mysqlRuntime) startMySQL(ctx context.Context, owner string) (string, fun
 		}
 		if r.stop != nil {
 			_, stopErr = r.stop.run(time.Minute)
+			// A failed start can leave an already stopped VM. Only continue
+			// to another engine when the VM manager confirms that state.
+			if stopErr != nil && r.isStopped != nil && r.isStopped() {
+				stopErr = nil
+			}
 		}
 		return errors.Join(removeErr, stopErr)
 	}
