@@ -118,13 +118,23 @@ type QueryStatementFinder interface {
 }
 
 type QueryStatement struct {
-	eleType declareElementType
-	Id      string `xml:"id,attr"`
-	Query   string `xml:",cdata"`
+	eleType    declareElementType
+	registered bool
+	Id         string `xml:"id,attr"`
+	Query      string `xml:",cdata"`
 	// clause 는 loader가 <if> 토큰을 수동 파싱하여 appendIf로 채운다(encoding/xml 미사용)
 	clause        []IfClause
 	columnMention []ColumnBind
 	HoldedQuery   string
+}
+
+func (stmt QueryStatement) bindErrorf(format string, args ...interface{}) error {
+	err := fmt.Errorf(format, args...)
+	// For inline statements Id contains the entire SQL, including literals.
+	if stmt.registered {
+		return fmt.Errorf("[%s] %w", stmt.Id, err)
+	}
+	return err
 }
 
 func (q QueryStatement) hasArrayBind() bool {
@@ -205,6 +215,7 @@ func (c ColumnBind) String() string {
 func (stmt QueryStatement) clone() QueryStatement {
 	clone := QueryStatement{}
 	clone.eleType = stmt.eleType
+	clone.registered = stmt.registered
 	clone.Id = stmt.Id
 	clone.Query = stmt.Query
 	clone.HoldedQuery = stmt.HoldedQuery
@@ -237,7 +248,9 @@ func DebugPrintParams(id string, params []interface{}) string {
 	var buffer bytes.Buffer
 	buffer.WriteString(fmt.Sprintf("\n[%s] params : ", id))
 	for _, v := range params {
-		switch reflect.TypeOf(v).Kind() {
+		switch reflect.ValueOf(v).Kind() {
+		case reflect.Invalid:
+			buffer.WriteString("[nil] ")
 		case reflect.Ptr:
 			if reflect.ValueOf(v).IsNil() {
 				buffer.WriteString("[nil] ")

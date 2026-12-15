@@ -83,7 +83,6 @@ type QuerymanPreference struct {
 	DebugLogger       Logger
 	SlowQueryDuration time.Duration
 	SlowQueryFunc     func(stmtId string, start time.Time, elapsed time.Duration)
-	UseDBTags         bool // Honor db tags when scanning structs. Disabled by default.
 	fieldNameConvert  fieldNameConvertMethod
 }
 
@@ -119,9 +118,6 @@ func NewQueryman(pref QuerymanPreference) (*QueryMan, error) {
 	manager.db.SetMaxOpenConns(pref.MaxOpenConns)
 	manager.db.SetMaxIdleConns(pref.MaxIdleConns)
 	manager.fieldNameConverter = newFieldNameConverter(pref.fieldNameConvert)
-	if pref.UseDBTags {
-		manager.fieldNameConverter = &dbTagConverter{FieldNameConvertStrategy: manager.fieldNameConverter}
-	}
 
 	err = loadXmlFile(manager, pref.queryFilePath, pref.Fileset)
 	if err != nil {

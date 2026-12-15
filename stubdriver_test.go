@@ -22,13 +22,16 @@ import (
 // stubState database/sql 백엔드 드라이버 동작을 제어하고 호출 횟수를 집계한다.
 // 실제 MySQL 없이 prepare/exec/query 경로를 검증하기 위한 stdlib 기반 stub이다.
 type stubState struct {
-	mu         sync.Mutex
-	execErr    error
-	queryErr   error
-	rows       driver.Rows
-	rowsErr    error // rows 반복(Next) 단계에서 반환할 에러 (스트리밍 중 timeout 재현)
-	execCalls  int
-	queryCalls int
+	mu           sync.Mutex
+	execErr      error
+	queryErr     error
+	rows         driver.Rows
+	rowsErr      error // rows 반복(Next) 단계에서 반환할 에러 (스트리밍 중 timeout 재현)
+	prepareCalls int
+	execCalls    int
+	queryCalls   int
+	lastQuery    string
+	lastArgs     []driver.Value
 }
 
 func (s *stubState) reset() {
@@ -38,8 +41,10 @@ func (s *stubState) reset() {
 	s.queryErr = nil
 	s.rows = nil
 	s.rowsErr = nil
+	s.prepareCalls = 0
 	s.execCalls = 0
 	s.queryCalls = 0
+	s.lastQuery, s.lastArgs = "", nil
 }
 
 func (s *stubState) execCount() int {
@@ -56,18 +61,25 @@ func (stubDriver) Open(name string) (driver.Conn, error) { return stubConn{}, ni
 
 type stubConn struct{}
 
-func (stubConn) Prepare(query string) (driver.Stmt, error) { return stubStmt{}, nil }
-func (stubConn) Close() error                              { return nil }
-func (stubConn) Begin() (driver.Tx, error)                 { return stubTx{}, nil }
+func (stubConn) Prepare(query string) (driver.Stmt, error) {
+	stub.mu.Lock()
+	stub.prepareCalls++
+	stub.mu.Unlock()
+	return stubStmt{query: query}, nil
+}
+func (stubConn) Close() error              { return nil }
+func (stubConn) Begin() (driver.Tx, error) { return stubTx{}, nil }
 
-type stubStmt struct{}
+type stubStmt struct{ query string }
 
 func (stubStmt) Close() error  { return nil }
 func (stubStmt) NumInput() int { return -1 }
 
-func (stubStmt) Exec(args []driver.Value) (driver.Result, error) {
+func (stmt stubStmt) Exec(args []driver.Value) (driver.Result, error) {
 	stub.mu.Lock()
 	stub.execCalls++
+	stub.lastQuery = stmt.query
+	stub.lastArgs = append([]driver.Value(nil), args...)
 	e := stub.execErr
 	stub.mu.Unlock()
 	if e != nil {
@@ -76,9 +88,11 @@ func (stubStmt) Exec(args []driver.Value) (driver.Result, error) {
 	return driver.RowsAffected(1), nil
 }
 
-func (stubStmt) Query(args []driver.Value) (driver.Rows, error) {
+func (stmt stubStmt) Query(args []driver.Value) (driver.Rows, error) {
 	stub.mu.Lock()
 	stub.queryCalls++
+	stub.lastQuery = stmt.query
+	stub.lastArgs = append([]driver.Value(nil), args...)
 	e, rows := stub.queryErr, stub.rows
 	stub.mu.Unlock()
 	if e != nil {

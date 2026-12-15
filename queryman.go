@@ -63,6 +63,7 @@ func (man *QueryMan) registStatement(queryStatement QueryStatement) error {
 		return fmt.Errorf("duplicated user statement id : %s", id)
 	}
 
+	queryStatement.registered = true
 	man.statementMap[id] = queryStatement
 
 	if man.preference.Debug {

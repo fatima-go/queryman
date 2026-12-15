@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -219,40 +220,53 @@ func (n *UserQueryNormalizer) resolveHolding(query string) string {
 	return buffer.String()
 }
 
+// Ignore whitespace and block comments between IN, '(' and the first bind.
+func trimSQLSuffix(s string) string {
+	for {
+		s = strings.TrimRightFunc(s, unicode.IsSpace)
+		if !strings.HasSuffix(s, "*/") {
+			return s
+		}
+		start := strings.LastIndex(s[:len(s)-2], "/*")
+		if start < 0 {
+			return s
+		}
+		s = s[:start]
+	}
+}
+
 func isInClause(sqlPrefix string) bool {
-	s := strings.Replace(sqlPrefix, " ", "", -1)
-	s = strings.Replace(s, "\n", "", -1)
-	s = strings.Replace(s, "\r", "", -1)
-	if len(s) < 3 {
+	s, ok := strings.CutSuffix(trimSQLSuffix(sqlPrefix), "(")
+	if !ok {
 		return false
 	}
-	if strings.ToUpper(s[len(s)-3:]) == "IN(" {
-		return true
+	s = trimSQLSuffix(s)
+	if len(s) < 2 || !strings.EqualFold(s[len(s)-2:], "IN") {
+		return false
 	}
-	return false
+	// Match the keyword, not a suffix of MIN, SIN or an identifier.
+	prev, _ := utf8.DecodeLastRuneInString(s[:len(s)-2])
+	return prev != '_' && prev != '$' && !unicode.IsLetter(prev) && !unicode.IsDigit(prev)
 }
 
 type StructureScanner struct {
 	scanIndex int
-	fields    []scanField
+	fields    []structField
 	source    *reflect.Value
 }
 
-type scanField struct {
+type structField struct {
 	name  string
 	index []int
 	tag   string
 }
 
-// dbTagConverter shares immutable field mappings across rows and transactions.
-type dbTagConverter struct {
-	FieldNameConvertStrategy
-	cache sync.Map // reflect.Type -> *dbTagFields
-}
+// Cache only immutable metadata, never values from individual calls.
+var structFields sync.Map // reflect.Type -> *dbTagFields
 
 type dbTagFields struct {
-	byColumn map[string]scanField
-	byName   map[string]scanField
+	byTag  map[string]structField
+	byName map[string]structField
 }
 
 // VisibleFields includes promoted fields even when their parent is excluded.
@@ -272,64 +286,76 @@ func scanTag(t reflect.Type, index []int) string {
 	return tag
 }
 
-func (c *dbTagConverter) fields(t reflect.Type) *dbTagFields {
-	if cached, ok := c.cache.Load(t); ok {
+func fieldsFor(t reflect.Type) *dbTagFields {
+	if cached, ok := structFields.Load(t); ok {
 		return cached.(*dbTagFields)
 	}
-	fields := &dbTagFields{byColumn: make(map[string]scanField), byName: make(map[string]scanField)}
+	fields := &dbTagFields{byTag: make(map[string]structField), byName: make(map[string]structField)}
 	for _, field := range reflect.VisibleFields(t) {
 		if !field.IsExported() {
 			continue
 		}
-		f := scanField{name: field.Name, index: field.Index, tag: scanTag(t, field.Index)}
+		f := structField{name: field.Name, index: field.Index, tag: scanTag(t, field.Index)}
 		fields.byName[f.name] = f
 		if f.tag == "" || f.tag == "-" {
 			continue
 		}
 		column := strings.ToLower(f.tag)
-		if _, exists := fields.byColumn[column]; exists {
-			fields.byColumn[column] = scanField{} // ambiguous column
+		if _, exists := fields.byTag[column]; exists {
+			fields.byTag[column] = structField{} // ambiguous column
 		} else {
-			fields.byColumn[column] = f
+			fields.byTag[column] = f
 		}
 	}
-	c.cache.Store(t, fields)
-	return fields
+	cached, _ := structFields.LoadOrStore(t, fields)
+	return cached.(*dbTagFields)
+}
+
+// Scan converts the column name first. Binding uses the exact Go name.
+// Both accept the same case-insensitive tag aliases.
+func (fields *dbTagFields) resolve(kind, key, name string) (structField, error) {
+	field, named := fields.byName[name]
+	tagged, alias := fields.byTag[strings.ToLower(key)]
+	if alias {
+		if tagged.index == nil {
+			return structField{}, fmt.Errorf("duplicate db tag for %s %q", kind, key)
+		}
+		if named && field.tag != "-" && field.name != tagged.name {
+			return structField{}, fmt.Errorf("ambiguous %s %q: matches fields %s and %s", kind, key, field.name, tagged.name)
+		}
+		return tagged, nil
+	}
+	if !named {
+		return structField{}, fmt.Errorf("%s %q has no matching struct field", kind, key)
+	}
+	if field.tag == "-" {
+		return structField{}, fmt.Errorf("%s %q cannot map to field %s excluded by db:%q", kind, key, name, field.tag)
+	}
+	return field, nil
 }
 
 func newStructureScanner(converter FieldNameConvertStrategy, columns []string, val *reflect.Value) (*StructureScanner, error) {
-	var tags *dbTagFields
-	if c, ok := converter.(*dbTagConverter); ok {
-		tags = c.fields(val.Type())
+	fields := fieldsFor(val.Type())
+	ss := &StructureScanner{source: val, fields: make([]structField, len(columns))}
+	type mapping struct {
+		column string
+		viaTag bool
 	}
-	ss := &StructureScanner{source: val, fields: make([]scanField, len(columns))}
+	seen := make(map[string]mapping, len(columns))
 	for i, column := range columns {
-		key := strings.ToLower(column)
-		if tags == nil {
-			name := converter.convertFieldName(key)
-			field, _ := val.Type().FieldByName(name)
-			ss.fields[i] = scanField{name: name, index: field.Index}
-			continue
+		name := converter.convertFieldName(strings.ToLower(column))
+		field, err := fields.resolve("column", column, name)
+		if err != nil {
+			return nil, err
 		}
-		if f, ok := tags.byColumn[key]; ok {
-			if f.index == nil {
-				return nil, fmt.Errorf("duplicate db tag for column %q", column)
-			}
-			ss.fields[i] = f
-			continue
+		// Preserve v1.2 column order, including NULL and sql.Scanner handling,
+		// when every column already resolved to this field without a tag.
+		viaTag := name != field.name
+		if prev, ok := seen[field.name]; ok && (prev.viaTag || viaTag) {
+			return nil, fmt.Errorf("columns %q and %q both map to field %s", prev.column, column, field.name)
 		}
-		f, ok := tags.byName[converter.convertFieldName(key)]
-		if !ok {
-			return nil, fmt.Errorf("column %q has no matching struct field", column)
-		}
-		switch f.tag {
-		case "-":
-			return nil, fmt.Errorf("column %q cannot map to field %s excluded by db:%q", column, f.name, f.tag)
-		case "":
-			ss.fields[i] = f
-		default:
-			return nil, fmt.Errorf("column %q cannot map to field %s tagged as %q", column, f.name, f.tag)
-		}
+		seen[field.name] = mapping{column: column, viaTag: viaTag}
+		ss.fields[i] = field
 	}
 	return ss, nil
 }
@@ -353,7 +379,7 @@ func (ss *StructureScanner) Scan(value interface{}) error {
 	if err != nil {
 		return fmt.Errorf("cannot scan field %s: %w", field.name, err)
 	}
-	if field.index == nil || !targetField.CanSet() {
+	if !targetField.CanSet() {
 		return fmt.Errorf("field %s is not exist or settable", field.name)
 	}
 

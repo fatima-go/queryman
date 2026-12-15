@@ -68,20 +68,11 @@ func (b *querymanBulk) AddBatch(params ...interface{}) (err error) {
 		}
 	}()
 
-	atype := reflect.TypeOf(params[0])
-	val := params[0]
-
-	// reform ptr
-	if atype.Kind() == reflect.Ptr {
-		atype = atype.Elem()
-		if reflect.ValueOf(val).IsNil() {
-			err = ErrNilPtr
-			return
-		}
-		val = reflect.ValueOf(val).Elem().Interface()
+	kind, val, err := firstArgument(b.stmt, params)
+	if err != nil {
+		return err
 	}
-
-	switch atype.Kind() {
+	switch kind {
 	case reflect.Interface:
 		return ErrInterfaceIsNotSupported
 	case reflect.Ptr:
@@ -150,49 +141,37 @@ func (b *querymanBulk) addMap(val interface{}) error {
 }
 
 func (b *querymanBulk) addWithObject(parameter interface{}) error {
-	m := flattenStructToMap(parameter)
-	return b.addWithMap(m)
+	args, err := bindStruct(b.stmt, parameter)
+	if err != nil {
+		return err
+	}
+	b.addParams(args...)
+	return nil
 }
 
 func (b *querymanBulk) addWithMap(m map[string]interface{}) error {
-	passing := make([]interface{}, 0)
-	for _, v := range b.stmt.columnMention {
-		found, ok := m[v.Name()]
-		if !ok {
-			return fmt.Errorf("addWithMap : not found \"%s\" from parameter values", v)
-		}
-		passing = append(passing, found)
+	args, err := bindMap(b.stmt, m)
+	if err != nil {
+		return err
 	}
-
-	b.addParams(passing...)
-
+	b.addParams(args...)
 	return nil
 }
 
 func (b *querymanBulk) addWithList(args []interface{}) error {
-	atype := reflect.TypeOf(args[0])
-	val := args[0]
-
-	// reform ptr
-	if atype.Kind() == reflect.Ptr {
-		atype = atype.Elem()
-
-		if reflect.ValueOf(args[0]).IsNil() {
-			return ErrNilPtr
-		}
-		val = reflect.ValueOf(val).Elem().Interface()
+	kind, val, err := firstArgument(b.stmt, args)
+	if err != nil {
+		return err
 	}
-
-	// check nested list
-	switch atype.Kind() {
+	switch kind {
 	case reflect.Slice:
 		return b.addWithNestedList(args)
 	case reflect.Struct:
 		if _, is := val.(driver.Valuer); !is {
-			return b.addWithStructList(args)
+			return b.addNamedRows(args, bindStruct)
 		}
 	case reflect.Map:
-		return b.addWithNestedMap(args)
+		return b.addNamedRows(args, bindMap)
 	}
 
 	if len(b.stmt.columnMention) > len(args) {
@@ -221,65 +200,17 @@ func (b *querymanBulk) addWithNestedList(args []interface{}) error {
 	return nil
 }
 
-func (b *querymanBulk) addWithStructList(args []interface{}) error {
-	for _, v := range args {
-		atype := reflect.TypeOf(v)
-		val := v
-
-		// reform ptr
-		if atype.Kind() == reflect.Ptr {
-			atype = atype.Elem()
-			if reflect.ValueOf(v).IsNil() {
-				return ErrNilPtr
-			}
-			val = reflect.ValueOf(v).Elem().Interface()
+func (b *querymanBulk) addNamedRows(rows []interface{}, bind rowBinder) error {
+	start, count := len(b.params), b.execCount
+	for i, row := range rows {
+		args, err := bindRow(b.stmt, row, i, bind)
+		if err != nil {
+			clear(b.params[start:])
+			b.params, b.execCount = b.params[:start], count
+			return err
 		}
-
-		m := flattenStructToMap(val)
-		passing := make([]interface{}, 0)
-
-		for _, v := range b.stmt.columnMention {
-			found, ok := m[v.Name()]
-			if !ok {
-				return fmt.Errorf("addWithStructList : not found \"%s\" from parameter values", v)
-			}
-			passing = append(passing, found)
-		}
-		b.addParams(passing...)
+		b.addParams(args...)
 	}
-
-	return nil
-}
-
-func (b *querymanBulk) addWithNestedMap(args []interface{}) error {
-	// all data in the list should be 'map'
-	for i, v := range args {
-		if reflect.TypeOf(v).Kind() != reflect.Map {
-			return fmt.Errorf("nested listing structure should have map type data only. %d=%s", i, reflect.TypeOf(v).String())
-		}
-		if len(b.stmt.columnMention) > reflect.ValueOf(v).Len() {
-			return fmt.Errorf("binding parameter count mismatch. defined=%d, args[%d]=%d", len(b.stmt.columnMention), i, reflect.ValueOf(v).Len())
-		}
-	}
-
-	for _, v := range args {
-		m, ok := v.(map[string]interface{})
-		if !ok {
-			return ErrInvalidMapType
-		}
-
-		passing := make([]interface{}, 0)
-		for _, v2 := range b.stmt.columnMention {
-			found, ok := m[v2.Name()]
-			if !ok {
-				return fmt.Errorf("not found \"%s\" from map", v)
-			}
-			passing = append(passing, found)
-		}
-
-		b.addParams(passing...)
-	}
-
 	return nil
 }
 

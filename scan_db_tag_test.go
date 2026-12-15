@@ -25,16 +25,13 @@ func (r *scanRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func newScanManager(t *testing.T, useTags bool, rows *scanRows) *QueryMan {
+func newScanManager(t *testing.T, rows *scanRows) *QueryMan {
 	t.Helper()
 	stub.reset()
 	t.Cleanup(stub.reset)
 	stub.rows = rows
 	pref := NewQuerymanPreference(t.TempDir(), "")
 	pref.DriverName = "queryman-stub"
-	if useTags {
-		pref.UseDBTags = true
-	}
 	man, err := NewQueryman(pref)
 	if err != nil {
 		t.Fatal(err)
@@ -46,10 +43,9 @@ func newScanManager(t *testing.T, useTags bool, rows *scanRows) *QueryMan {
 
 func TestScanDBTags(t *testing.T) {
 	type member struct {
-		ID       int64 `db:"member_no"`
-		MemberNo int64
-		Name     string `db:""`
-		Email    sql.NullString
+		ID    int64  `db:"member_no"`
+		Name  string `db:""`
+		Email sql.NullString
 	}
 	for _, single := range []bool{true, false} {
 		name := "Query"
@@ -57,7 +53,7 @@ func TestScanDBTags(t *testing.T) {
 			name = "QueryRow"
 		}
 		t.Run(name, func(t *testing.T) {
-			man := newScanManager(t, true, &scanRows{
+			man := newScanManager(t, &scanRows{
 				columns: []string{"MEMBER_NO", "name", "email"},
 				data:    [][]driver.Value{{int64(7), "Kim", "kim@example.com"}, {int64(8), "Lee", nil}},
 			})
@@ -87,13 +83,14 @@ func TestScanDBTagsErrors(t *testing.T) {
 	type member struct {
 		Token string `db:"-"`
 		Name  string `db:"alias"`
+		Other string `db:"name"`
 		A     int    `db:"duplicate"`
 		B     int    `db:"DUPLICATE"`
 	}
 	for _, column := range []string{"token", "name", "unknown", "duplicate"} {
 		for _, method := range []string{"Query", "QueryRow"} {
 			t.Run(method+"/"+column, func(t *testing.T) {
-				man := newScanManager(t, true, &scanRows{[]string{column}, [][]driver.Value{{int64(5)}}})
+				man := newScanManager(t, &scanRows{[]string{column}, [][]driver.Value{{int64(5)}}})
 				got := member{Token: "keep"}
 				var err error
 				if method == "QueryRow" {
@@ -108,7 +105,7 @@ func TestScanDBTagsErrors(t *testing.T) {
 				}
 				msg := map[string]string{
 					"token":     `column "token" cannot map to field Token excluded by db:"-"`,
-					"name":      `column "name" cannot map to field Name tagged as "alias"`,
+					"name":      `ambiguous column "name"`,
 					"unknown":   `column "unknown" has no matching struct field`,
 					"duplicate": "duplicate db tag",
 				}[column]
@@ -125,16 +122,15 @@ func TestScanDBTagsErrors(t *testing.T) {
 
 func TestScanDBTagsCompatibility(t *testing.T) {
 	data := func() *scanRows { return &scanRows{[]string{"member_no", "name"}, [][]driver.Value{{int64(7), "Kim"}}} }
-	man := newScanManager(t, false, data())
+	man := newScanManager(t, data())
 	var got struct {
-		ID       int64 `db:"member_no"`
 		MemberNo int64
-		Name     string `db:"-"`
+		Name     string
 	}
-	if err := man.QueryRowWithStmt("members").Scan(&got); err != nil || got.ID != 0 || got.MemberNo != 7 || got.Name != "Kim" {
+	if err := man.QueryRowWithStmt("members").Scan(&got); err != nil || got.MemberNo != 7 || got.Name != "Kim" {
 		t.Fatalf("default scan: %+v, %v", got, err)
 	}
-	enabled := newScanManager(t, true, data())
+	enabled := newScanManager(t, data())
 	var id int64
 	var name string
 	if err := enabled.QueryRowWithStmt("members").Scan(&id, &name); err != nil || id != 7 || name != "Kim" {
@@ -149,7 +145,7 @@ func TestScanEmbeddedTagsInTransaction(t *testing.T) {
 	}
 	var dst struct{ *Base }
 	dst.Base = &Base{}
-	man := newScanManager(t, true, &scanRows{[]string{"member_name", "age"}, [][]driver.Value{{"Kim", int64(37)}}})
+	man := newScanManager(t, &scanRows{[]string{"member_name", "age"}, [][]driver.Value{{"Kim", int64(37)}}})
 	tx, err := man.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +168,7 @@ func TestScanExcludedEmbeddedFields(t *testing.T) {
 	for _, col := range []string{"member_name", "name", "age"} {
 		t.Run(col, func(t *testing.T) {
 			var dst struct{ Nested }
-			man := newScanManager(t, true, &scanRows{[]string{col}, [][]driver.Value{{int64(5)}}})
+			man := newScanManager(t, &scanRows{[]string{col}, [][]driver.Value{{int64(5)}}})
 			err := man.QueryRowWithStmt("members").Scan(&dst)
 			if err == nil || !strings.Contains(err.Error(), col) || dst.Base != (Base{}) {
 				t.Fatalf("got %+v, %v", dst, err)
@@ -188,7 +184,7 @@ func TestScanNilEmbeddedPointer(t *testing.T) {
 	for _, col := range []string{"name", "member_name"} {
 		for _, method := range []string{"Query", "QueryRow"} {
 			t.Run(method+"/"+col, func(t *testing.T) {
-				man := newScanManager(t, col == "member_name", &scanRows{[]string{col}, [][]driver.Value{{"Kim"}}})
+				man := newScanManager(t, &scanRows{[]string{col}, [][]driver.Value{{"Kim"}}})
 				var dst struct{ *Base }
 				done := make(chan error, 1)
 				go func() {
@@ -215,5 +211,58 @@ func TestScanNilEmbeddedPointer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestScanLegacyDuplicateColumns(t *testing.T) {
+	for _, method := range []string{"Query", "QueryRow"} {
+		t.Run(method, func(t *testing.T) {
+			scan := func(columns []string, values []driver.Value, dst any) error {
+				man := newScanManager(t, &scanRows{columns, [][]driver.Value{values}})
+				if method == "QueryRow" {
+					return man.QueryRowWithStmt("members").Scan(dst)
+				}
+				rows := man.QueryWithStmt("members")
+				defer rows.Close()
+				if !rows.Next() {
+					t.Fatalf("missing row: %v", rows.GetError())
+				}
+				return rows.Scan(dst)
+			}
+			for _, cols := range [][]string{{"id", "id"}, {"ID", "Id"}, {"id", "id_"}} {
+				var row struct{ Id int64 }
+				if err := scan(cols, []driver.Value{int64(7), int64(8)}, &row); err != nil || row.Id != 8 {
+					t.Errorf("%v: %+v, %v", cols, row, err)
+				}
+			}
+
+			// A plain field ignores NULL. A Scanner must see both values.
+			cols, values := []string{"id", "id"}, []driver.Value{int64(7), nil}
+			var plain struct{ Id int64 }
+			if err := scan(cols, values, &plain); err != nil || plain.Id != 7 {
+				t.Fatalf("plain: %+v, %v", plain, err)
+			}
+			var nullable struct{ Id sql.NullInt64 }
+			nullable.Id = sql.NullInt64{Int64: 42, Valid: true}
+			if err := scan(cols, values, &nullable); err != nil || nullable.Id.Valid {
+				t.Fatalf("nullable: %+v, %v", nullable, err)
+			}
+			type member struct {
+				Name string `db:"member_name"`
+			}
+			var dst member
+			if err := scan([]string{"name", "NAME"}, []driver.Value{"a", "b"}, &dst); err != nil || dst.Name != "b" {
+				t.Fatalf("legacy name: %+v, %v", dst, err)
+			}
+			for _, pair := range [][]string{{"name", "member_name"}, {"member_name", "name"}, {"member_name", "MEMBER_NAME"}} {
+				err := scan(pair, []driver.Value{"c", "d"}, &dst)
+				if err == nil || !strings.Contains(err.Error(), "both map") || dst.Name != "b" {
+					t.Errorf("%v: %+v, %v", pair, dst, err)
+				}
+			}
+			if err := scan([]string{"name", "unknown"}, []driver.Value{"c", "d"}, &dst); err == nil || dst.Name != "b" {
+				t.Errorf("unknown column changed destination: %+v, %v", dst, err)
+			}
+		})
 	}
 }
