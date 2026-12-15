@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"log"
 	"reflect"
 	"strings"
 	"testing"
@@ -68,6 +69,8 @@ func TestRejectEmptyINBeforeDB(t *testing.T) {
 
 func TestINExpansionAndOrdinaryNull(t *testing.T) {
 	man := newScanManager(t, nil)
+	var output strings.Builder
+	man.preference.DebugLogger = log.New(&output, "", 0)
 	man.preference.Debug = true
 	ids := []int64{1, 2, 3}
 	const q = "SELECT id FROM t WHERE id IN ({ids}) AND {Status} IS NULL"
@@ -87,6 +90,16 @@ func TestINExpansionAndOrdinaryNull(t *testing.T) {
 			assertBoundSQL(t, "SELECT id FROM t WHERE id IN (?,?,?) AND ? IS NULL", int64(1), int64(2), int64(3), nil)
 		}
 	}
+	if !strings.Contains(output.String(), "SELECT id FROM t WHERE id IN (?,?,?) AND ? IS NULL") {
+		t.Fatalf("missing expanded query: %s", output.String())
+	}
+	output.Reset()
+	if _, err := man.ExecuteWithStmt("UPDATE t SET f=1 WHERE id IN ({ids})", map[string]any{"ids": ids}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "UPDATE t SET f=1 WHERE id IN (?,?,?)") {
+		t.Fatalf("missing expanded update: %s", output.String())
+	}
 	for _, input := range []any{[]any{nil}, sql.NullInt64{}} {
 		if _, err := man.ExecuteWithStmt("UPDATE t SET f=1 WHERE id IN ({ids})", input); err != nil {
 			t.Fatal(err)
@@ -100,12 +113,12 @@ func TestINExpansionAndOrdinaryNull(t *testing.T) {
 }
 
 func TestINKeywordAndExpansionBoundaries(t *testing.T) {
-	for _, prefix := range []string{"id IN (", "id not in\t (\n", "id IN /* set */ ( /* ids */ ", "lower(x)in("} {
+	for _, prefix := range []string{"id IN (", "id not in (\r\n", "lower(x)in("} {
 		if !isInClause(prefix) {
 			t.Errorf("missed %q", prefix)
 		}
 	}
-	for _, prefix := range []string{"SELECT MIN(", "SELECT SIN (", "prefix_in(", "f1in(", "id I N (", "id IN (?, "} {
+	for _, prefix := range []string{"SELECT MIN(", "SELECT SIN (", "prefix_in(", "id not in\t (\n", "id IN (\t", "id IN /* set */ (", "id IN ( /* ids */ ", "f1in(", "id I N (", "id IN (?, "} {
 		if isInClause(prefix) {
 			t.Errorf("false IN in %q", prefix)
 		}
@@ -370,6 +383,46 @@ func TestRejectedINDoesNotRecordExecution(t *testing.T) {
 	}
 }
 
+func TestLegacyINSeparators(t *testing.T) {
+	man := newScanManager(t, nil)
+	type row struct{ Status, A, B int }
+	for _, clause := range []string{"IN (\n\t{A}, {B})", "IN\t({A}, {B})", "IN (/*ids*/{A}, {B})", "IN /*ids*/ ({A}, {B})"} {
+		q := "UPDATE t SET f={Status} WHERE id " + clause
+		for _, args := range []any{[]row{{1, 12, 49}, {2, 49, 50}}, []map[string]any{{"Status": 1, "A": 12, "B": 49}}, []any{1, 12, 49}} {
+			if _, err := man.ExecuteWithStmt(q, args); err != nil {
+				t.Fatalf("%s %T: %v", clause, args, err)
+			}
+		}
+		r := man.QueryWithStmt("SELECT id FROM t WHERE id "+clause, []any{12, 49})
+		r.Close()
+		if err := r.GetError(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stub.execCount() != 16 {
+		t.Fatalf("got %d writes", stub.execCount())
+	}
+}
+
+func TestINBytesRemainScalarOnlyForLegacySeparators(t *testing.T) {
+	man := newScanManager(t, nil)
+	id := []byte("12")
+	for _, tc := range []struct {
+		clause, expected string
+		args             []driver.Value
+	}{
+		{"IN (\t{Id})", "IN ( ?)", []driver.Value{id}},
+		{"IN (/*id*/{Id})", "IN (/*id*/?)", []driver.Value{id}},
+		{"IN ({Id})", "IN (?,?)", []driver.Value{int64(49), int64(50)}},
+	} {
+		const prefix = "UPDATE t SET f=1 WHERE id "
+		if _, err := man.ExecuteWithStmt(prefix+tc.clause, map[string]any{"Id": id}); err != nil {
+			t.Fatal(err)
+		}
+		assertBoundSQL(t, prefix+tc.expected, tc.args...)
+	}
+}
+
 func TestBulkRejectsDroppedArguments(t *testing.T) {
 	man := newScanManager(t, nil)
 	b, err := man.CreateBulkWithStmt("INSERT INTO t(id,f) VALUES ({Id},{F})")
@@ -403,4 +456,23 @@ func TestBulkRejectsDroppedArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertBoundSQL(t, "INSERT INTO t(id) VALUES (7)")
+}
+
+func TestNamedRowsCanceledBeforePrepare(t *testing.T) {
+	man := newScanManager(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	_, err := execNamedRows(newContextBoundProxy(man, ctx), QueryStatement{Id: "insert"}, []any{1, 2}, func(_ QueryStatement, row any) ([]any, error) {
+		calls++
+		cancel()
+		return []any{row}, nil
+	})
+	if calls != 1 {
+		t.Fatalf("bound %d rows after cancellation during first row", calls)
+	}
+	if qe, ok := AsQueryError(err); !ok || qe.Op != "bind" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected cancellation: %v", err)
+	}
+	assertNoDBCalls(t)
 }

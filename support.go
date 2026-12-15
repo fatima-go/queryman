@@ -220,27 +220,15 @@ func (n *UserQueryNormalizer) resolveHolding(query string) string {
 	return buffer.String()
 }
 
-// Ignore whitespace and block comments between IN, '(' and the first bind.
-func trimSQLSuffix(s string) string {
-	for {
-		s = strings.TrimRightFunc(s, unicode.IsSpace)
-		if !strings.HasSuffix(s, "*/") {
-			return s
-		}
-		start := strings.LastIndex(s[:len(s)-2], "/*")
-		if start < 0 {
-			return s
-		}
-		s = s[:start]
-	}
-}
-
+// Keep the v1.2 separators. Accepting tabs or comments here could turn
+// a scalar []byte into multiple IN values and update different rows.
 func isInClause(sqlPrefix string) bool {
-	s, ok := strings.CutSuffix(trimSQLSuffix(sqlPrefix), "(")
+	const separators = " \r\n"
+	s, ok := strings.CutSuffix(strings.TrimRight(sqlPrefix, separators), "(")
 	if !ok {
 		return false
 	}
-	s = trimSQLSuffix(s)
+	s = strings.TrimRight(s, separators)
 	if len(s) < 2 || !strings.EqualFold(s[len(s)-2:], "IN") {
 		return false
 	}

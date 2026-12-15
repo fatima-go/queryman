@@ -23,12 +23,12 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-// QueryError DB 왕복 실패에 쿼리 컨텍스트를 부여하는 에러 타입.
+// QueryError DB 왕복 실패와 다건 바인딩 취소에 쿼리 컨텍스트를 부여하는 에러 타입.
 // Unwrap을 통해 원본 에러(드라이버/database/sql)를 보존하므로
 // errors.Is/As 체인 검사가 그대로 동작한다.
 type QueryError struct {
 	StmtId  string        // query XML statement id (예: selectTrackMeta)
-	Op      string        // "query" | "exec" | "prepare"
+	Op      string        // "query" | "exec" | "prepare" | "bind"
 	Elapsed time.Duration // 실행 시작부터 에러 발생까지 경과 시간
 	Err     error         // 원본 에러
 }
@@ -45,7 +45,7 @@ func (e *QueryError) Unwrap() error {
 	return e.Err
 }
 
-// wrapQueryError DB 왕복에서 발생한 에러만 QueryError로 래핑한다.
+// wrapQueryError DB 왕복 에러와 다건 바인딩 취소를 QueryError로 래핑한다.
 // nil, queryman 센티널(ErrNoRows 등), 이미 래핑된 *QueryError는 그대로 반환한다.
 func wrapQueryError(stmtId, op string, start time.Time, err error) error {
 	if err == nil {

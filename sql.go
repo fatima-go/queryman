@@ -129,6 +129,7 @@ func execBound(sqlProxy SqlProxy, stmt QueryStatement, param []interface{}) (sql
 		return nil, err
 	}
 	if sqlProxy.debugEnabled() {
+		stmt.Query = effectiveQuery
 		sqlProxy.debugPrint("%s", stmt.Debug(param...))
 	}
 
@@ -246,12 +247,12 @@ func execNamedRows(sqlProxy SqlProxy, stmt QueryStatement, rows []interface{}, b
 	result := ExecMultiResult{}
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
-		return result, wrapQueryError(stmt.Id, "prepare", start, err)
+		return result, wrapQueryError(stmt.Id, "bind", start, err)
 	}
 	params := make([][]interface{}, len(rows))
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
-			return result, wrapQueryError(stmt.Id, "prepare", start, err)
+			return result, wrapQueryError(stmt.Id, "bind", start, err)
 		}
 		args, err := bindRow(stmt, row, i, bind)
 		if err != nil {
@@ -571,6 +572,7 @@ func queryBound(sqlProxy SqlProxy, stmt QueryStatement, param []interface{}) *Qu
 
 	// 쿼리가 timeout 등으로 블록되어도 어떤 쿼리가 나갔는지 즉시 로깅하도록 실행 전에 출력한다
 	if sqlProxy.debugEnabled() {
+		stmt.Query = effectiveQuery
 		sqlProxy.debugPrint("%s", stmt.Debug(param...))
 	}
 	rows, err := sqlProxy.query(effectiveQuery, param...)

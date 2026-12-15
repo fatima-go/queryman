@@ -321,3 +321,31 @@ func TestIntegrationBindingGuards(t *testing.T) {
 	}
 	count("id=8", 0)
 }
+
+func TestIntegrationLegacyINTargets(t *testing.T) {
+	tx, err := newMySQLManager(t).BeginTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecuteWithStmtContext(t.Context(), q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TEMPORARY TABLE legacy_in (id INT PRIMARY KEY, f INT DEFAULT 0)")
+	exec("INSERT INTO legacy_in(id) VALUES (12),(49),(50)")
+	// ASCII '1' and '2' are 49 and 50. Expanding the bytes silently updates both.
+	exec("UPDATE legacy_in SET f=1 WHERE id IN (\t{A})", map[string]any{"A": []byte("12")})
+	var ids string
+	if err := tx.QueryRowWithStmt("SELECT GROUP_CONCAT(id ORDER BY id) FROM legacy_in WHERE f=1").Scan(&ids); err != nil || ids != "12" {
+		t.Fatalf("updated ids %q: %v", ids, err)
+	}
+	type row struct{ F, A, B int }
+	exec("UPDATE legacy_in SET f={F} WHERE id IN (\n\t{A}, {B})", []row{{2, 49, 49}, {2, 50, 50}})
+	var count int
+	if err := tx.QueryRowWithStmt("SELECT COUNT(*) FROM legacy_in WHERE f=2 AND id IN (/*ids*/{A},{B})", []any{49, 50}).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("matched %d: %v", count, err)
+	}
+}
